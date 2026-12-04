@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 mkdir -p target
-cargo +nightly-2025-11-15 rustc --manifest-path ebpf/Cargo.toml --release --target bpfel-unknown-none -Zbuild-std=core -- --emit=obj="$PWD/target/observe.bc"
+cargo +nightly-2025-11-15 rustc --manifest-path ebpf/Cargo.toml --release --target bpfel-unknown-none -Zbuild-std=core -- -C debuginfo=2 --emit=obj="$PWD/target/observe.bc"
 opt21 -O2 target/observe.bc -o target/observe.opt.bc
 llc21 -march=bpfel -filetype=obj target/observe.opt.bc -o target/observe.o
 readelf -h target/observe.o | grep -q 'Linux BPF'

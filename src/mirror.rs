@@ -13,7 +13,7 @@ use std::{
     cmp::Reverse,
     collections::BinaryHeap,
     net::{Ipv4Addr, Ipv6Addr},
-    os::fd::{AsFd, AsRawFd},
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     time::Instant,
 };
 
@@ -22,9 +22,9 @@ unsafe impl aya::Pod for FlowKey {}
 unsafe impl aya::Pod for Counts {}
 unsafe impl aya::Pod for Rule {}
 const _: () =
-    assert!(size_of::<FlowKey>() == 40 && size_of::<Counts>() == 168 && size_of::<Rule>() == 40);
+    assert!(size_of::<FlowKey>() == 40 && size_of::<Counts>() == 184 && size_of::<Rule>() == 40);
 
-fn rule(ports: crate::view::Ports, vlan: Option<u16>, cidr: Option<IpNet>) -> Rule {
+pub(crate) fn rule(ports: crate::view::Ports, vlan: Option<u16>, cidr: Option<IpNet>) -> Rule {
     let mut r = Rule {
         port: ports.0,
         end_port: ports.1,
@@ -46,16 +46,34 @@ fn rule(ports: crate::view::Ports, vlan: Option<u16>, cidr: Option<IpNet>) -> Ru
     }
     r
 }
-fn endpoint(e: Endpoint, family: u8) -> String {
-    if family == 4 {
-        format!(
-            "{}:{}",
-            Ipv4Addr::from(<[u8; 4]>::try_from(&e.address[..4]).unwrap()),
-            e.port
-        )
+fn endpoint(e: Endpoint, family: u8) -> std::net::SocketAddr {
+    let ip = if family == 4 {
+        std::net::IpAddr::V4(Ipv4Addr::new(
+            e.address[0],
+            e.address[1],
+            e.address[2],
+            e.address[3],
+        ))
     } else {
-        format!("[{}]:{}", Ipv6Addr::from(e.address), e.port)
+        std::net::IpAddr::V6(Ipv6Addr::from(e.address))
+    };
+    std::net::SocketAddr::new(ip, e.port)
+}
+pub(crate) fn flow_matches(
+    f: &Filter,
+    rule: &Rule,
+    k: &FlowKey,
+    age_ns: u64,
+    packets: [u64; 2],
+) -> bool {
+    if f.age.is_some_and(|s| age_ns / 1_000_000_000 < s) || !rule.matches(k) {
+        return false;
     }
+    f.endpoints.as_ref().is_none_or(|expr| {
+        let a = endpoint(k.a, k.family);
+        let b = endpoint(k.b, k.family);
+        (packets[0] > 0 && expr.matches(a, b)) || (packets[1] > 0 && expr.matches(b, a))
+    })
 }
 fn monotonic() -> Result<u64> {
     let mut t: libc::timespec = unsafe { std::mem::zeroed() };
@@ -97,7 +115,34 @@ fn reclaim(fd: i32, candidate: &Candidate) -> Result<()> {
     }
     Ok(())
 }
+// Protocol zero holds packet memberships without receiving a second copy of traffic.
+fn promiscuity_socket() -> std::io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+fn join_promiscuous(fd: &OwnedFd, index: u32) -> std::io::Result<()> {
+    let mut req: libc::packet_mreq = unsafe { std::mem::zeroed() };
+    req.mr_ifindex = index as i32;
+    req.mr_type = libc::PACKET_MR_PROMISC as u16;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_PACKET,
+            libc::PACKET_ADD_MEMBERSHIP,
+            &raw const req as *const _,
+            size_of_val(&req) as _,
+        )
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 pub struct Collector {
+    _membership: OwnedFd,
     bpf: Ebpf,
     interfaces: std::collections::HashMap<u32, String>,
     idle_ns: u64,
@@ -142,6 +187,8 @@ impl Collector {
             .try_into()?;
         observe.load()?;
         let mut interfaces = std::collections::HashMap::new();
+        let membership = promiscuity_socket()
+            .map_err(|e| format!("mirror promiscuity socket (CAP_NET_RAW): {e}"))?;
         for device in iface {
             let name = std::ffi::CString::new(device.as_str())?;
             let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
@@ -151,9 +198,12 @@ impl Collector {
             observe
                 .attach_to_if_index(index, XdpFlags::SKB_MODE)
                 .map_err(|e| format!("generic XDP attach {device}: {e:?}"))?;
+            join_promiscuous(&membership, index)
+                .map_err(|e| format!("promiscuous membership {device}: {e}"))?;
             interfaces.insert(index, device.clone());
         }
         Ok(Self {
+            _membership: membership,
             bpf,
             interfaces,
             idle_ns,
@@ -204,7 +254,7 @@ impl Collector {
             }
             total += 1;
             let age = c.last_ns.saturating_sub(c.first_ns);
-            if f.age.is_some_and(|seconds| age / 1_000_000_000 < seconds) || !query.matches(&k) {
+            if !flow_matches(f, &query, &k, age, c.packets) {
                 continue;
             }
             let rank = match f.sort {
@@ -236,8 +286,8 @@ impl Collector {
             .into_sorted_vec()
             .into_iter()
             .map(|Reverse((_, k, c))| {
-                let a = endpoint(k.a, k.family);
-                let b = endpoint(k.b, k.family);
+                let a = endpoint(k.a, k.family).to_string();
+                let b = endpoint(k.b, k.family).to_string();
                 let age = (c.last_ns - c.first_ns) / 1_000_000;
                 let idle = now.saturating_sub(c.last_ns) / 1_000_000;
                 let state = if c.reset != 0 {
@@ -251,7 +301,9 @@ impl Collector {
                     }
                 };
                 let start = if c.syn_seen == 0 { "midstream" } else { "SYN" };
+                let optional_size = |n:Option<u32>| n.map_or_else(|| "unobserved".into(), |v|v.to_string());
                 Record {
+                    values:crate::view::SampleValues::Mirror { key:k, packets:c.packets, age:c.last_ns.saturating_sub(c.first_ns), idle:now.saturating_sub(c.last_ns),bytes:c.bytes[0].saturating_add(c.bytes[1]) },
                     id: format!("{a}/{b}/{}/{}", k.vlan, c.first_ns),
                     cells: vec![
                         age.to_string(),
@@ -272,19 +324,65 @@ impl Collector {
                             .unwrap_or_else(|| "—".into()),
                     ],
                     detail: format!(
-                        "state={state} start={start} idle_ms={idle} first_ns={} first_at={} last_at={} total_bytes={} a_gaps={} b_gaps={} a_fills={} b_fills={} a_dup_bytes={} b_dup_bytes={}",
+                        "state={state} start={start} idle_ms={idle} first_ns={} first_at={} last_at={} total_bytes={} a_mss={} b_mss={} a_max_ip_bytes={} b_max_ip_bytes={} a_gaps={} b_gaps={} a_fills={} b_fills={} a_dup_bytes={} b_dup_bytes={}",
                         c.first_ns,observed_time(c.first_ns),observed_time(c.last_ns),u128::from(c.bytes[0])+u128::from(c.bytes[1]),
+                        optional_size(c.mss_plus_one[0].checked_sub(1)),optional_size(c.mss_plus_one[1].checked_sub(1)),
+                        optional_size((c.max_ip_bytes[0]>0).then_some(c.max_ip_bytes[0])),optional_size((c.max_ip_bytes[1]>0).then_some(c.max_ip_bytes[1])),
                         c.seq_track[0].gaps,c.seq_track[1].gaps,c.seq_track[0].fills,c.seq_track[1].fills,
                         c.seq_track[0].duplicate_bytes,c.seq_track[1].duplicate_bytes
                     ),
                 }
             })
             .collect();
-        let skips = PerCpuArray::<_, u64>::try_from(self.bpf.map("SKIPS").ok_or("missing SKIPS")?)?;
-        let skipped = |i| -> Result<u64> { Ok(skips.get(&i, 0)?.iter().sum()) };
+        let outcomes =
+            PerCpuArray::<_, u64>::try_from(self.bpf.map("OUTCOMES").ok_or("missing OUTCOMES")?)?;
+        let mut counts = [0u64; 7];
+        for (index, value) in counts.iter_mut().enumerate() {
+            *value = outcomes.get(&(index as u32), 0)?.iter().sum();
+        }
+        let rx: u64 = counts.iter().sum();
+        let [unsupported, malformed, insert_failed, contention, other_protocol, filter_rejected, tracked_packets] =
+            counts;
         self.sequence += 1;
-        Ok(Snapshot{at:Instant::now(),completed_at:std::time::SystemTime::now(),status:format!("tuples={total} unsupported={} malformed={} insert_failed={} contention={} unstable={unstable} expiry_candidates={} sample={}",
-            skipped(0)?,skipped(1)?,skipped(2)?,skipped(3)?,expired.len(),self.sequence),
+        Ok(Snapshot{at:Instant::now(),completed_at:std::time::SystemTime::now(),status:format!("tuples={total} xdp_rx={rx} tracked_packets={tracked_packets} other_protocol={other_protocol} filter_rejected={filter_rejected} unsupported={unsupported} malformed={malformed} insert_failed={insert_failed} contention={contention} unstable={unstable} expiry_candidates={} sample={}",expired.len(),self.sequence),
             columns:"observed_ms a b vlan a_bytes b_bytes a_packets b_packets last_a_rx_iface last_b_rx_iface",rows})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mirror_filter_uses_only_observed_directions() {
+        let key = FlowKey {
+            family: 6,
+            a: Endpoint {
+                address: Ipv6Addr::LOCALHOST.octets(),
+                port: 50000,
+            },
+            b: Endpoint {
+                address: "2001:db8::2".parse::<Ipv6Addr>().unwrap().octets(),
+                port: 443,
+            },
+            ..Default::default()
+        };
+        let accepts = |text, packets| {
+            let f = Filter::parse(text, false).unwrap();
+            flow_matches(
+                &f,
+                &rule(f.port.unwrap_or_default(), f.vlan, f.cidr),
+                &key,
+                0,
+                packets,
+            )
+        };
+        assert!(accepts(
+            "port=443 ip6 and src host ::1 and dst portrange 440-445",
+            [1, 0]
+        ));
+        assert!(!accepts("tcp src port 443", [1, 0]));
+        assert!(accepts("tcp src port 443", [1, 1]));
+        assert!(!accepts("src port 443 and dst net 2001:db8::/32", [1, 1]));
+        assert!(accepts("not (port 80 or ip)", [0, 1]));
     }
 }

@@ -38,15 +38,15 @@ fn request(family: u8, mark: u32, mask: u32) -> [u8; 88] {
     b
 }
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
-struct Row {
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct Row {
     recvq: u32,
     sendq: u32,
     cookie: u64,
     local: SocketAddr,
     peer: SocketAddr,
     state: u8,
-    keepalive_timer: bool,
+    keepalive: Option<(u32, u8)>,
     mark: u32,
     skmem: [u32; 9],
     memory_fields: usize,
@@ -54,7 +54,7 @@ struct Row {
 }
 // Linux UAPI struct tcp_info is append-only. Retain the returned prefix without
 // allocating per socket; format values only for rows that make the top list.
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct TcpInfo {
     data: [u8; 248],
     len: usize,
@@ -154,6 +154,30 @@ impl TcpInfo {
     }
 }
 impl Row {
+    pub(crate) fn matches(&self, f: &crate::view::Filter, age: u64) -> bool {
+        f.endpoints
+            .as_ref()
+            .is_none_or(|e| e.matches(self.local, self.peer))
+            && (f.age.is_some_and(|a| age >= a)
+                || f.memory.is_some_and(|m| self.memory() >= m)
+                || (f.age.is_none() && f.memory.is_none()))
+    }
+    pub(crate) fn rank(&self, sort: crate::view::Sort, age: u64) -> Option<u128> {
+        use crate::view::Sort;
+        match sort {
+            Sort::Default | Sort::Memory => Some(u128::from(self.memory())),
+            Sort::Age => Some(u128::from(age)),
+            Sort::Rx => Some(self.skmem[0].into()),
+            Sort::Tx => Some(self.skmem[5].into()),
+            Sort::Recvq => Some(self.recvq.into()),
+            Sort::Sendq => Some(self.sendq.into()),
+            Sort::Rtt => self.tcp.number32(68).filter(|&v| v > 0).map(u128::from),
+            Sort::Retrans => self.tcp.number32(100).map(u128::from),
+            Sort::Bytes => self.tcp.transfer_bytes(),
+            Sort::Idle => unreachable!("validated socket sort"),
+        }
+    }
+
     fn memory(&self) -> u64 {
         u64::from(self.skmem[0]) + u64::from(self.skmem[5])
     }
@@ -211,7 +235,7 @@ fn decode(b: &[u8]) -> Result<Row> {
         peer: SocketAddr::new(addr(24)?, u16::from_be_bytes([b[6], b[7]])),
         state: b[1],
         // ss -o labels inet_diag_msg.idiag_timer == 2 as keepalive.
-        keepalive_timer: b[2] == 2,
+        keepalive: (b[2] == 2).then(|| (u32_at(b, 52), b[3])),
         recvq: u32_at(b, 56),
         sendq: u32_at(b, 60),
         skmem,
@@ -323,29 +347,9 @@ impl Collector {
                 current.insert(r.cookie, first);
                 let memory = r.memory();
                 buffers += memory;
-                if f.endpoints
-                    .as_ref()
-                    .is_some_and(|e| !e.matches(r.local, r.peer))
-                {
-                    return;
-                }
                 let age = now.duration_since(first).as_secs();
-                if f.age.is_some_and(|a| age >= a)
-                    || f.memory.is_some_and(|m| memory >= m)
-                    || (f.age.is_none() && f.memory.is_none())
-                {
-                    let rank = match f.sort {
-                        Sort::Default | Sort::Memory => Some(u128::from(memory)),
-                        Sort::Age => Some(u128::from(age)),
-                        Sort::Rx => Some(r.skmem[0].into()),
-                        Sort::Tx => Some(r.skmem[5].into()),
-                        Sort::Recvq => Some(r.recvq.into()),
-                        Sort::Sendq => Some(r.sendq.into()),
-                        Sort::Rtt => r.tcp.number32(68).filter(|&v| v > 0).map(u128::from),
-                        Sort::Retrans => r.tcp.number32(100).map(u128::from),
-                        Sort::Bytes => r.tcp.transfer_bytes(),
-                        Sort::Idle => unreachable!("validated socket sort"),
-                    };
+                if r.matches(f, age) {
+                    let rank = r.rank(f.sort, age);
                     top.push(Reverse((rank, memory, age, r)));
                     if top.len() > 100 {
                         top.pop();
@@ -379,7 +383,9 @@ impl Collector {
                         r.tcp.transfer_bytes().map_or_else(||"—".into(),|n|n.to_string()),
                         r.tcp.number64(128).map_or_else(||"—".into(),|n|n.to_string()),
                         r.tcp.number64(200).map_or_else(||"—".into(),|n|n.to_string()),
-                        if r.keepalive_timer { "observed" } else { "unobserved" }.into(),
+                        if r.keepalive.is_some() { "observed" } else { "unobserved" }.into(),
+                        r.keepalive.map_or_else(||"—".into(),|(ms,_)|ms.to_string()),
+                        r.keepalive.map_or_else(||"—".into(),|(_,n)|n.to_string()),
                     ],
                     detail: format!(
                         "{}   socket buffers: {memory} B   observed >= {age}s | TCP_INFO: congestion={}  {} | Socket memory (bytes): {}",
@@ -391,6 +397,7 @@ impl Collector {
                         r.tcp.algorithm(), r.tcp.detail(),
                         ["rx_alloc","rx_limit","tx_alloc","tx_limit","fwd_alloc","tx_queued","optmem","backlog","drops_pkts"].iter().zip(&r.skmem[..r.memory_fields]).map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("  ")
                     ),
+                    values:crate::view::SampleValues::Socket(r,age),
                 }
             })
             .collect();
@@ -413,7 +420,7 @@ impl Collector {
                 self.seen.len(),
                 started.elapsed().as_millis(),buffers,delta,order.key()
             ),
-            columns: "cookie mark local peer state observed_s rx_alloc tx_queued buffer_bytes rtt_us cwnd_segs total_retrans congestion rto_us snd_mss_B unacked lost recvq_bytes sendq_bytes total_bytes received_bytes sent_bytes keepalive_timer",
+            columns: "cookie mark local peer state observed_s rx_alloc tx_queued buffer_bytes rtt_us cwnd_segs total_retrans congestion rto_us snd_mss_B unacked lost recvq_bytes sendq_bytes total_bytes received_bytes sent_bytes keepalive_timer keepalive_expires_ms keepalive_probes_out",
             rows,
         })
     }

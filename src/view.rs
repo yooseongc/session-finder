@@ -177,7 +177,7 @@ impl Filter {
         let mut f = Self::default();
         let mut terms = text.split_whitespace().peekable();
         while let Some(term) = terms.next() {
-            if inline && !term.contains('=') {
+            if !term.contains('=') {
                 f.endpoints = Some(
                     std::iter::once(term)
                         .chain(terms)
@@ -204,7 +204,20 @@ impl Filter {
         Ok(f)
     }
 }
+#[derive(Clone)]
+pub(crate) enum SampleValues {
+    Socket(crate::inline::Row, u64),
+    Mirror {
+        key: crate::wire::FlowKey,
+        packets: [u64; 2],
+        age: u64,
+        idle: u64,
+        bytes: u64,
+    },
+}
+#[derive(Clone)]
 pub struct Record {
+    pub(crate) values: SampleValues,
     pub id: String,
     pub cells: Vec<String>,
     pub detail: String,
@@ -246,6 +259,55 @@ pub fn local_timestamp(at: std::time::SystemTime) -> String {
     )
 }
 impl Snapshot {
+    pub fn filtered(&self, f: &Filter) -> Self {
+        let rule = mirror::rule(f.port.unwrap_or_default(), f.vlan, f.cidr);
+        let mut matches = Vec::new();
+        for row in &self.rows {
+            let rank = match &row.values {
+                SampleValues::Socket(r, age) if r.matches(f, *age) => r.rank(f.sort, *age),
+                SampleValues::Mirror {
+                    key,
+                    packets,
+                    age,
+                    idle,
+                    bytes,
+                } if mirror::flow_matches(f, &rule, key, *age, *packets) => {
+                    Some(u128::from(match f.sort {
+                        Sort::Bytes => *bytes,
+                        Sort::Idle => *idle,
+                        _ => *age,
+                    }))
+                }
+                _ => continue,
+            };
+            matches.push((std::cmp::Reverse(rank), row));
+        }
+        matches.sort_by_key(|(rank, _)| *rank);
+        let order = if f.sort == Sort::Default {
+            Sort::Memory
+        } else {
+            f.sort
+        };
+        let status = self
+            .status
+            .split_whitespace()
+            .map(|s| {
+                if s.starts_with("sort=") {
+                    format!("sort={}", order.key())
+                } else {
+                    s.into()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        Self {
+            at: self.at,
+            completed_at: self.completed_at,
+            columns: self.columns,
+            status,
+            rows: matches.into_iter().map(|(_, r)| r.clone()).collect(),
+        }
+    }
     pub fn print(&self, details: bool) {
         println!("# {}", self.status);
         println!("{}{}", self.columns, if details { " detail" } else { "" });

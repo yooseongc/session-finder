@@ -62,7 +62,7 @@ impl Expression {
 }
 type Tokens<'a> = std::iter::Peekable<std::str::SplitWhitespace<'a>>;
 fn atom(tokens: &mut Tokens<'_>) -> Result<Node, String> {
-    let mut word = tokens.next().ok_or("expected socket predicate")?;
+    let mut word = tokens.next().ok_or("expected endpoint predicate")?;
     match word {
         "(" => {
             let n = expression(tokens)?;
@@ -113,7 +113,7 @@ fn atom(tokens: &mut Tokens<'_>) -> Result<Node, String> {
             }
             Predicate::Ports(a, b)
         }
-        _ => return Err(format!("unsupported socket predicate: {word}")),
+        _ => return Err(format!("unsupported endpoint predicate: {word}")),
     };
     Ok(Node::Endpoint(side, pred))
 }
@@ -134,7 +134,7 @@ impl FromStr for Expression {
     type Err = String;
     fn from_str(text: &str) -> Result<Self, String> {
         if text.len() > 512 {
-            return Err("socket filter exceeds 512 bytes".into());
+            return Err("endpoint filter exceeds 512 bytes".into());
         }
         let spaced = text.replace('(', " ( ").replace(')', " ) ");
         let mut tokens = spaced.split_whitespace().peekable();

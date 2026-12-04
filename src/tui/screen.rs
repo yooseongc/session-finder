@@ -30,7 +30,7 @@ pub(super) struct ViewState<'a> {
     pub message: &'a str,
     pub filter: &'a str,
     pub pending: bool,
-    pub pinned: bool,
+    pub pinned: Option<usize>,
     pub edit: Option<&'a str>,
 }
 fn ink(c: Color) -> Style {
@@ -269,6 +269,10 @@ fn inspect(
                 "킵얼라이브 타이머  {}",
                 value(&r.cells[22], 22, true)
             )));
+            if r.cells[22] == "observed" {
+                lines.push(Line::raw(format!("만료까지  {} ms", r.cells[23])));
+                lines.push(Line::raw(format!("미응답 프로브  {}개", r.cells[24])));
+            }
             lines.push(Line::default());
             lines.push(Line::styled("누적 통신량", bold(ACCENT)));
             lines.push(Line::raw(format!("합계  {} B", r.cells[19])));
@@ -364,6 +368,11 @@ fn inspect(
 fn metric_label(key: &str) -> &str {
     match key {
         "total_bytes" => "누적 관측 통신량 (B)",
+        "a_mss" => "A 광고 MSS (B)",
+        "b_mss" => "B 광고 MSS (B)",
+        "a_max_ip_bytes" => "A→B 최대 관측 IP 크기 (B)",
+        "b_max_ip_bytes" => "B→A 최대 관측 IP 크기 (B)",
+        "unobserved" => "미관측",
         "a_gaps" => "A→B 시퀀스 공백 (회)",
         "b_gaps" => "B→A 시퀀스 공백 (회)",
         "a_fills" => "A→B 뒤늦은 공백 채움 (회)",
@@ -428,6 +437,10 @@ fn metric_label(key: &str) -> &str {
         "sort" => "정렬",
         "dump_ms" => "수집 시간 (ms)",
         "insert_failed" => "흐름 추가 실패",
+        "xdp_rx" => "XDP 수신 패킷",
+        "tracked_packets" => "TCP 집계 패킷",
+        "other_protocol" => "기타 프로토콜",
+        "filter_rejected" => "수집 필터 제외",
         "contention" => "갱신 경합",
         "unstable" => "불안정 표본",
         "malformed" => "손상 헤더",
@@ -519,7 +532,7 @@ pub(super) fn draw(f: &mut Frame, s: &ViewState) -> Navigation {
         ])),
         brand,
     );
-    let freshness = if s.pinned {
+    let freshness = if s.pinned.is_some() {
         format!(
             "표본 고정 #{}",
             s.sample
@@ -555,8 +568,20 @@ pub(super) fn draw(f: &mut Frame, s: &ViewState) -> Navigation {
                 format!(" {count} {}", if tab.inline { "소켓" } else { "흐름" }),
                 bold(INK),
             ),
-            Span::styled(format!(" · {}개 표시", snapshot.rows.len()), ink(MUTED)),
+            Span::styled(
+                match s.pinned {
+                    Some(n) => format!(" · 고정 {n}개 중 {}개 표시", snapshot.rows.len()),
+                    None => format!(" · {}개 표시", snapshot.rows.len()),
+                },
+                ink(MUTED),
+            ),
         ];
+        if let (Some(rx), Some(tcp)) = (stat(status, "xdp_rx"), stat(status, "tracked_packets")) {
+            parts.push(Span::styled(
+                format!(" · XDP 수신 {rx} · TCP 집계 {tcp}"),
+                ink(ACCENT),
+            ));
+        }
         if let Some(ms) = stat(status, "dump_ms") {
             if let (Some(total), Some(delta), Some(sort)) = (
                 stat(status, "scope_buffers"),
@@ -660,7 +685,7 @@ pub(super) fn draw(f: &mut Frame, s: &ViewState) -> Navigation {
         if tab.inline {
             "Enter 적용 · Esc 취소   memory=1048576 tcp and dst port 443"
         } else {
-            "Enter 적용 · Esc 취소   age=30 vlan=120 cidr=10.0.0.0/8 port=443 sort=bytes"
+            "Enter 적용 · Esc 취소   age=30 sort=bytes tcp dst port 443"
         }
     } else if s.details {
         "? 도움말 · PgUp/PgDn 이동 · Enter 목록 · s 중지 · q 종료"
@@ -672,16 +697,12 @@ pub(super) fn draw(f: &mut Frame, s: &ViewState) -> Navigation {
     f.render_widget(
         Paragraph::new(format!(
             " {} · {}{keys}",
-            if s.pinned {
+            if s.pinned.is_some() {
                 "p 실시간 복귀"
             } else {
                 "p 표본 고정"
             },
-            if tab.inline && !editing {
-                "o 정렬 · "
-            } else {
-                ""
-            }
+            if !editing { "o 정렬 · " } else { "" }
         ))
         .style(ink(MUTED).bg(PANEL)),
         help,

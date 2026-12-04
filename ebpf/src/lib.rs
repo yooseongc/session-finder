@@ -35,7 +35,7 @@ static RULE: MapDef = map::<u32, Rule>(2, 1);
 static IDLE: MapDef = map::<u32, u64>(2, 1);
 #[link_section = "maps"]
 #[no_mangle]
-static SKIPS: MapDef = map::<u32, u64>(6, 4); // unsupported, malformed, full, concurrent writer
+static OUTCOMES: MapDef = map::<u32, u64>(6, 7); // unsupported, malformed, full, contention, other protocol, filtered, tracked
 #[link_section = "license"]
 #[no_mangle]
 static LICENSE: [u8; 4] = *b"GPL\0";
@@ -46,8 +46,8 @@ unsafe fn lookup<K, V>(map: &MapDef, key: &K) -> *mut V {
     f(map, key)
 }
 #[inline(always)]
-unsafe fn skip(index: u32) {
-    let p: *mut u64 = lookup(&SKIPS, &index);
+unsafe fn record_outcome(index: u32) {
+    let p: *mut u64 = lookup(&OUTCOMES, &index);
     if !p.is_null() {
         *p += 1;
     }
@@ -55,6 +55,69 @@ unsafe fn skip(index: u32) {
 #[inline(always)]
 unsafe fn word(p: *const u8) -> u16 {
     u16::from_be_bytes([*p, *p.add(1)])
+}
+// bpf_loop verifies the callback once instead of exploring every possible
+// option layout while loading the observer.
+#[repr(C)]
+struct Options {
+    tcp: *const u8,
+    end: usize,
+    header: usize,
+    offset: usize,
+    mss: u32,
+}
+unsafe extern "C" fn next_option(_: u64, options: *mut Options) -> i64 {
+    let s = &mut *options;
+    let offset = s.offset;
+    if offset >= s.header || offset >= 60 {
+        return 1;
+    }
+    let opt = s.tcp.add(offset);
+    if opt.add(1) as usize > s.end {
+        return 1;
+    }
+    match *opt {
+        0 => return 1,
+        1 => s.offset = offset + 1,
+        kind => {
+            if offset + 2 > s.header || opt.add(2) as usize > s.end {
+                return 1;
+            }
+            let len = *opt.add(1) as usize;
+            if len < 2 || offset + len > s.header {
+                return 1;
+            }
+            if kind == 2 {
+                if len == 4 && opt.add(4) as usize <= s.end {
+                    s.mss = u32::from(word(opt.add(2))) + 1;
+                }
+                return 1;
+            }
+            s.offset = offset + len;
+        }
+    }
+    0
+}
+#[inline(always)]
+unsafe fn advertised_mss(tcp: *const u8, end: usize, header: usize) -> u32 {
+    if header == 20 {
+        return 0;
+    }
+    let mut options = Options {
+        tcp,
+        end,
+        header,
+        offset: 20,
+        mss: 0,
+    };
+    let iter: unsafe extern "C" fn(
+        u32,
+        unsafe extern "C" fn(u64, *mut Options) -> i64,
+        *mut Options,
+        u64,
+    ) -> i64 = mem::transmute(181usize);
+    iter(40, next_option, &mut options, 0);
+    options.mss
 }
 #[inline(always)]
 unsafe fn count(ctx: *const u32) -> Result<(), u32> {
@@ -87,7 +150,7 @@ unsafe fn count(ctx: *const u32) -> Result<(), u32> {
                 return Err(1);
             }
             if *ip.add(9) != 6 {
-                return Ok(());
+                return Err(4);
             }
             if word(ip.add(6)) & 0x3fff != 0 {
                 return Err(0);
@@ -110,7 +173,7 @@ unsafe fn count(ctx: *const u32) -> Result<(), u32> {
             match *ip.add(6) {
                 6 => (),
                 0 | 43 | 44 | 50 | 51 | 60 => return Err(0),
-                _ => return Ok(()),
+                _ => return Err(4),
             }
             let len = word(ip.add(4));
             if len == 0 {
@@ -121,7 +184,7 @@ unsafe fn count(ctx: *const u32) -> Result<(), u32> {
             (6, 40, 40 + len as usize)
         }
         0x8100 | 0x88a8 => return Err(0),
-        _ => return Ok(()),
+        _ => return Err(4),
     };
     let tcp = ip.add(header);
     if tcp.add(20) as usize > end || total > end.wrapping_sub(ip as usize) {
@@ -143,9 +206,14 @@ unsafe fn count(ctx: *const u32) -> Result<(), u32> {
     let reverse = normalize(&mut key);
     let rule: *mut Rule = lookup(&RULE, &0u32);
     if rule.is_null() || !(*rule).matches(&key) {
-        return Ok(());
+        return Err(5);
     }
     let flags = *tcp.add(13);
+    let mss = if flags & 2 != 0 {
+        advertised_mss(tcp, end, thl)
+    } else {
+        0
+    };
     let seq = u32::from_be(ptr::read_unaligned(tcp.add(4).cast::<u32>()));
     let idle: *mut u64 = lookup(&IDLE, &0u32);
     if idle.is_null() {
@@ -174,7 +242,12 @@ unsafe fn count(ctx: *const u32) -> Result<(), u32> {
         (total - header - thl) as u64,
         *idle,
     );
-    (*value).last_ingress[reverse as usize] = ingress;
+    let dir = reverse as usize;
+    (*value).max_ip_bytes[dir] = (*value).max_ip_bytes[dir].max(total as u32);
+    if mss != 0 {
+        (*value).mss_plus_one[dir] = mss;
+    }
+    (*value).last_ingress[dir] = ingress;
     release(value, version);
     Ok(())
 }
@@ -247,8 +320,6 @@ pub unsafe extern "C" fn gc(ctx: *const u32) -> u32 {
 #[no_mangle]
 #[link_section = "xdp"]
 pub unsafe extern "C" fn observe(ctx: *const u32) -> u32 {
-    if let Err(reason) = count(ctx) {
-        skip(reason);
-    }
+    record_outcome(count(ctx).err().unwrap_or(6));
     2 // XDP_PASS, including every parse/lookup failure
 }

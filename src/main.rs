@@ -14,7 +14,7 @@ use std::path::PathBuf;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
-#[command(about = "TCP session finder")]
+#[command(version, about = "TCP session finder")]
 struct Cli {
     #[command(subcommand)]
     mode: Option<Mode>,
@@ -60,6 +60,9 @@ enum Mode {
     Mirror {
         #[arg(long, required = true)]
         iface: Vec<String>,
+        /// Flow display expression, e.g. 'tcp and dst port 443'.
+        #[arg(long)]
+        filter: Option<socket_filter::Expression>,
         #[arg(long, default_value = "0")]
         port: view::Ports,
         #[arg(long, default_value_t = 262144, value_parser = clap::value_parser!(u32).range(1..=1048576))]
@@ -126,6 +129,7 @@ fn main() -> Result<()> {
                 tui,
             ),
             Mode::Mirror {
+                filter,
                 iface,
                 port,
                 capacity,
@@ -151,6 +155,7 @@ fn main() -> Result<()> {
                 },
                 Filter {
                     age: min_age,
+                    endpoints: filter,
                     sort,
                     ..Default::default()
                 },

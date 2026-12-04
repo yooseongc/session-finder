@@ -54,6 +54,9 @@ pub struct FlowKey {
 #[derive(Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Counts {
     pub version: u64,
+    // Zero is unobserved; store advertised MSS + 1 so a wire value of zero is representable.
+    pub mss_plus_one: [u32; 2],
+    pub max_ip_bytes: [u32; 2],
     pub last_ingress: [u32; 2],
     pub bytes: [u64; 2],
     pub packets: [u64; 2],
@@ -159,6 +162,8 @@ impl Counts {
             self.first_ns = now;
             self.bytes = [0; 2];
             self.packets = [0; 2];
+            self.mss_plus_one = [0; 2];
+            self.max_ip_bytes = [0; 2];
             self.last_ingress = [0; 2];
             self.seq_track = [SeqTrack::default(); 2];
             self.fin = 0;

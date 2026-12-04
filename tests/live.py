@@ -28,13 +28,13 @@ def lifetime():
         tx.bind(("sf-tx", 0))
         def send(reverse, size, **kwargs):
             tx.send(mirrored(reverse, size, **kwargs))
-        send(False, 0, flags=2, seq=10)
+        send(False, 0, flags=2, seq=10, options=bytes.fromhex("03030701020405b4"))
         send(False, 3, seq=11)
-        send(False, 0, flags=2, seq=10)
+        send(False, 0, flags=2, seq=10, options=bytes.fromhex("03030701020405b4"))
         send(False, 0, flags=17)
         with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as other:
             other.bind(("sf-rx", 0))
-            other.send(mirrored(True, 9))
+            other.send(mirrored(True, 9, flags=18, options=bytes.fromhex("02040578")))
         send(False, 0, port=40001, flags=17)
         send(True, 0, port=40001, flags=17)
         send(False, 2, port=40002)
@@ -50,6 +50,9 @@ def lifetime():
         assert p.returncode == 0, err
     assert "tuples=4 " in out, out
     observed=next(line for line in out.splitlines() if ":40003 " in line)
+    assert "a_mss=unobserved b_mss=unobserved a_max_ip_bytes=48 b_max_ip_bytes=unobserved" in observed, observed
+    handshake=next(line for line in out.splitlines() if ":40000 " in line)
+    assert "a_mss=1460 b_mss=1400 a_max_ip_bytes=48 b_max_ip_bytes=53" in handshake, handshake
     fields=dict(t.split("=",1) for t in observed.split() if "=" in t)
     first,last=(datetime.fromisoformat(fields[key]) for key in ("first_at","last_at"))
     assert first.utcoffset()==timedelta(hours=9) and first <= last,fields
@@ -108,6 +111,7 @@ def terminal():
             server, _ = listener.accept()
             with server:
                 server.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x123)
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 client.sendall(bytes(8000))
                 raw = command(BIN,"socket","--mark","0x123","--samples","1","--details",
                               "--filter",f"tcp and src port {server.getsockname()[1]}")
@@ -164,6 +168,8 @@ def terminal():
                     positions = [header.index(label) for label in labels]
                     assert positions == sorted(positions), header
                     screen("킵얼라이브 타이머")
+                    screen("만료까지")
+                    screen("미응답 프로브  0개")
                     command(*tmux, "resize-window", "-x", "85", "-y", "21")
                     screen("로컬 주소", absent="선택한 세션")
                     command(*tmux, "resize-window", "-x", "180", "-y", "32")
@@ -191,7 +197,15 @@ def terminal():
                     screen("표본 고정 #")
                     snapshot_clock=re.search(r"표본 완료\s+([^+]+\+09:00)",screen("+09:00")).group(1)
                     key("f")
-                    screen("실시간 복귀 후")
+                    key("C-u")
+                    field("tcp dst port 0")
+                    key("Enter")
+                    screen("고정 1개 중 0개 표시")
+                    key("f","C-u","Enter","o")
+                    screen("소켓 정렬")
+                    key("PageDown","Enter")
+                    screen("sort=bytes")
+                    screen("고정 1개 중 1개 표시")
                     client.sendall(bytes(4321))
                     time.sleep(2.2)
                     frozen=screen(f"합계  {int(row[6])+int(row[7])} B")
@@ -226,10 +240,31 @@ def terminal():
                     assert "100 B" in table and "40 B" in table,table
                     key("Enter")
                     screen("연결 도중")
-                    key("Enter", "f")
-                    command(*tmux, "send-keys", "-l", "port=80")
+                    key("PageDown")
+                    screen("A→B 최대 관측 IP 크기 (B)  140")
+                    screen("B→A 최대 관측 IP 크기 (B)  80")
+                    key("PageUp")
+                    key("Enter","f")
+                    field("tcp and (src port 443 or dst port 80)")
                     key("Enter")
-                    screen("port=80", absent="192.0.2.1:40000")
+                    screen("192.0.2.1:40000")
+                    key("f","C-u")
+                    field("tcp dst port 80")
+                    key("Enter")
+                    screen("조건에 맞는 세션 없음")
+                    key("f","C-u","Enter")
+                    screen("192.0.2.1:40000")
+                    key("p","f")
+                    command(*tmux, "send-keys", "-l", "port=443 tcp dst port 80")
+                    key("Enter")
+                    screen("tcp dst port 80", absent="192.0.2.1:40000")
+                    key("f","C-u","Enter","o")
+                    screen("미러 정렬")
+                    key("Down","Enter")
+                    screen("sort=bytes")
+                    screen("192.0.2.1:40000")
+                    key("p")
+                    screen("전체 세션",absent="sort=bytes")
                     command(*tmux, "resize-window", "-x", "64", "-y", "18")
                     screen("세션 / 미러")
                     key("F5")
@@ -273,8 +308,8 @@ def socket_ranking():
                       "--min-memory",str(total+1)).splitlines()
         assert len(empty)==4 and f"scope_buffers={total} " in empty[0],empty
         assert "delta_bytes=—" in empty[0] and "delta_bytes=+0" in empty[2],empty
-        for client,server in pairs:
-            server.sendall(bytes(200))
+        for size,(_,server) in enumerate(pairs, 1):
+            server.sendall(bytes(500 - 2 * size))
         traffic=command(*args,"--sort","bytes").splitlines()
         indexes={key:i for i,key in enumerate(traffic[1].split())}
         rows=[line.split() for line in traffic[2:]]
@@ -301,6 +336,13 @@ def socket_ranking():
             command(*mux,"send-keys","PageDown")
             selected_peer(12)
             command(*mux,"send-keys","PageUp")
+            selected_peer(0)
+            command(*mux,"send-keys","p","f","C-u")
+            command(*mux,"send-keys","-l","sort=recvq")
+            command(*mux,"send-keys","Enter")
+            selected_peer(99)
+            command(*mux,"send-keys","p")
+            command(*mux,"send-keys","o","Enter")
             selected_peer(0)
         finally:
             subprocess.run(mux+["kill-server"],capture_output=True)
