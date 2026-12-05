@@ -13,6 +13,7 @@ use crossterm::{
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal as RatatuiTerminal};
+mod export;
 mod help;
 mod screen;
 mod setup;
@@ -418,6 +419,13 @@ fn monitor(terminal: &mut Ui, tab: &Tab) -> Result<bool> {
                     selected = 0;
                     selected_id = None;
                     offset = 0;
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(sample) = snap.as_deref().filter(|s| !s.rows.is_empty()) {
+                    export::show(terminal, tab, sample, &applied, selected, pinned.is_some())?;
+                } else {
+                    note = "내보낼 결과가 없습니다".into();
                 }
             }
             KeyCode::Char('?') => help::show(terminal, tab.inline)?,

@@ -131,7 +131,7 @@ const MIRROR: [Column; 10] = [
     col(7, "B 패킷", 9, true),
 ];
 
-fn value(raw: &str, index: usize, inline: bool) -> String {
+pub(super) fn value(raw: &str, index: usize, inline: bool) -> String {
     match (inline, index) {
         (true, 22) => if raw == "observed" {
             "관측됨"
@@ -365,7 +365,7 @@ fn inspect(
         );
     }
 }
-fn metric_label(key: &str) -> &str {
+pub(super) fn metric_label(key: &str) -> &str {
     match key {
         "total_bytes" => "누적 관측 통신량 (B)",
         "a_mss" => "A 광고 MSS (B)",
@@ -463,7 +463,7 @@ fn metric_label(key: &str) -> &str {
         _ => key,
     }
 }
-fn stat<'a>(status: &'a str, key: &str) -> Option<&'a str> {
+pub(super) fn stat<'a>(status: &'a str, key: &str) -> Option<&'a str> {
     status
         .split_whitespace()
         .filter_map(|s| s.split_once('='))
@@ -702,7 +702,11 @@ pub(super) fn draw(f: &mut Frame, s: &ViewState) -> Navigation {
             } else {
                 "p 표본 고정"
             },
-            if !editing { "o 정렬 · " } else { "" }
+            if !editing {
+                "e 내보내기 · o 정렬 · "
+            } else {
+                ""
+            }
         ))
         .style(ink(MUTED).bg(PANEL)),
         help,

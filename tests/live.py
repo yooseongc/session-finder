@@ -263,6 +263,25 @@ def terminal():
                     key("Down","Enter")
                     screen("sort=bytes")
                     screen("192.0.2.1:40000")
+                    key("e","Down","s","C-u")
+                    field("/tmp/mirror.md")
+                    key("Enter")
+                    screen("저장했습니다")
+                    with open("/tmp/mirror.md") as saved:
+                        md=saved.read()
+                    assert "고정 #" in md and "| 최대 관측 IP 크기 (B) | 140 | 80 |" in md and "광고 MSS (B): A 미관측 · B 미관측" in md, md
+                    command(*tmux,"set-option","-s","set-clipboard","on")
+                    key("c")
+                    screen("클립보드 복사 요청")
+                    assert subprocess.check_output(tmux+["save-buffer","-"])==md.encode(), "OSC 52 clipboard differs from saved Markdown"
+                    key("s","Enter")
+                    screen("덮어쓸까요?")
+                    key("n")
+                    screen("실행 장비의 저장 경로")
+                    key("Escape")
+                    screen("범위 선택")
+                    key("Escape")
+                    screen("표본 고정 #")
                     key("p")
                     screen("전체 세션",absent="sort=bytes")
                     command(*tmux, "resize-window", "-x", "64", "-y", "18")
@@ -334,6 +353,27 @@ def socket_ranking():
             command(*mux,"send-keys","F5")
             selected_peer(0)
             command(*mux,"send-keys","PageDown")
+            selected_peer(12)
+            def save_report(path):
+                command(*mux,"send-keys","s","C-u")
+                command(*mux,"send-keys","-l",path)
+                command(*mux,"send-keys","Enter")
+                for _ in range(50):
+                    if os.path.exists(path):
+                        with open(path) as saved:
+                            return saved.read()
+                    time.sleep(0.1)
+                raise AssertionError(command(*mux,"capture-pane","-p"))
+            command(*mux,"send-keys","e")
+            summary=save_report("/tmp/socket-summary.md")
+            assert len(re.findall(r"^\| \d+ \|",summary,re.M)) == 10 and "### 세션" not in summary,summary
+            command(*mux,"send-keys","Down")
+            detail=save_report("/tmp/socket-selected.md")
+            assert "### 세션 013" in detail and rows[12][indexes["peer"]] in detail and "TCP 전송 지표" in detail,detail
+            command(*mux,"send-keys","Down")
+            full=save_report("/tmp/socket-all.md")
+            assert full.count("### 세션") == 10 and len(set(re.findall(r"표본 완료 시각.*",summary+detail+full)))==1,full
+            command(*mux,"send-keys","Escape")
             selected_peer(12)
             command(*mux,"send-keys","PageUp")
             selected_peer(0)
