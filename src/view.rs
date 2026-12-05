@@ -222,7 +222,16 @@ pub struct Record {
     pub cells: Vec<String>,
     pub detail: String,
 }
+#[derive(Clone)]
+pub struct InterfaceSample {
+    pub name: String,
+    pub index: u32,
+    pub rx: u64,
+    pub tracked: u64,
+    pub pps: Option<f64>,
+}
 pub struct Snapshot {
+    pub interfaces: Vec<InterfaceSample>,
     pub at: Instant,
     pub completed_at: std::time::SystemTime,
     pub status: String,
@@ -301,6 +310,7 @@ impl Snapshot {
             .collect::<Vec<_>>()
             .join(" ");
         Self {
+            interfaces: self.interfaces.clone(),
             at: self.at,
             completed_at: self.completed_at,
             columns: self.columns,
@@ -309,7 +319,19 @@ impl Snapshot {
         }
     }
     pub fn print(&self, details: bool) {
-        println!("# {}", self.status);
+        print!("# {}", self.status);
+        for nic in &self.interfaces {
+            print!(
+                " if{}_rx={} if{}_tcp={} if{}_pps={}",
+                nic.index,
+                nic.rx,
+                nic.index,
+                nic.tracked,
+                nic.index,
+                nic.pps.map_or_else(|| "—".into(), |n| format!("{n:.1}"))
+            );
+        }
+        println!();
         println!("{}{}", self.columns, if details { " detail" } else { "" });
         for r in &self.rows {
             if details {
@@ -320,27 +342,56 @@ impl Snapshot {
         }
     }
 }
-pub enum Collector {
+enum Backend {
     Inline(inline::Collector),
     Mirror(mirror::Collector),
+}
+pub struct Collector {
+    backend: Backend,
+    previous: Option<Instant>,
+    recent: std::collections::VecDeque<Duration>,
 }
 impl Collector {
     pub fn open(source: &Source) -> Result<Self> {
         source.validate()?;
-        match source {
-            Source::Inline { netns, mark, mask } => Ok(Self::Inline(inline::Collector::open(
-                netns.as_deref(),
-                *mark,
-                *mask,
-            )?)),
-            Source::Mirror { .. } => Ok(Self::Mirror(mirror::Collector::open(source)?)),
-        }
+        let backend = match source {
+            Source::Inline { netns, mark, mask } => {
+                Backend::Inline(inline::Collector::open(netns.as_deref(), *mark, *mask)?)
+            }
+            Source::Mirror { .. } => Backend::Mirror(mirror::Collector::open(source)?),
+        };
+        Ok(Self {
+            backend,
+            previous: None,
+            recent: Default::default(),
+        })
     }
     pub fn sample(&mut self, f: &Filter) -> Result<Snapshot> {
-        match self {
-            Self::Inline(c) => c.sample(f),
-            Self::Mirror(c) => c.sample(f),
+        let start = Instant::now();
+        let mut snapshot = match &mut self.backend {
+            Backend::Inline(c) => c.sample(f)?,
+            Backend::Mirror(c) => c.sample(f)?,
+        };
+        let end = Instant::now();
+        let cost = end.duration_since(start);
+        if self.recent.len() == 60 {
+            self.recent.pop_front();
         }
+        self.recent.push_back(cost);
+        let peak = self.recent.iter().max().unwrap();
+        let interval = self
+            .previous
+            .replace(end)
+            .map(|t| end.duration_since(t).as_millis().to_string())
+            .unwrap_or_else(|| "—".into());
+        use std::fmt::Write;
+        write!(
+            snapshot.status,
+            " collect_ms={} interval_ms={interval} peak60_ms={}",
+            cost.as_millis(),
+            peak.as_millis()
+        )?;
+        Ok(snapshot)
     }
 }
 pub fn cli(

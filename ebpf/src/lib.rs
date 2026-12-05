@@ -35,7 +35,7 @@ static RULE: MapDef = map::<u32, Rule>(2, 1);
 static IDLE: MapDef = map::<u32, u64>(2, 1);
 #[link_section = "maps"]
 #[no_mangle]
-static OUTCOMES: MapDef = map::<u32, u64>(6, 7); // unsupported, malformed, full, contention, other protocol, filtered, tracked
+static OUTCOMES: MapDef = map::<u32, [u64; 7]>(5, 1); // unsupported, malformed, full, contention, other protocol, filtered, tracked
 #[link_section = "license"]
 #[no_mangle]
 static LICENSE: [u8; 4] = *b"GPL\0";
@@ -46,10 +46,10 @@ unsafe fn lookup<K, V>(map: &MapDef, key: &K) -> *mut V {
     f(map, key)
 }
 #[inline(always)]
-unsafe fn record_outcome(index: u32) {
-    let p: *mut u64 = lookup(&OUTCOMES, &index);
-    if !p.is_null() {
-        *p += 1;
+unsafe fn record_outcome(ingress: u32, index: u32) {
+    let p: *mut [u64; 7] = lookup(&OUTCOMES, &ingress);
+    if !p.is_null() && index < 7 {
+        (*p)[index as usize] += 1;
     }
 }
 #[inline(always)]
@@ -320,6 +320,6 @@ pub unsafe extern "C" fn gc(ctx: *const u32) -> u32 {
 #[no_mangle]
 #[link_section = "xdp"]
 pub unsafe extern "C" fn observe(ctx: *const u32) -> u32 {
-    record_outcome(count(ctx).err().unwrap_or(6));
+    record_outcome(*ctx.add(3), count(ctx).err().unwrap_or(6));
     2 // XDP_PASS, including every parse/lookup failure
 }

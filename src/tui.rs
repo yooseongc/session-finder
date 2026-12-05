@@ -91,7 +91,11 @@ impl Tab {
                 idle,
                 grace,
                 capacity,
-                port,
+                if *port == crate::view::Ports::default() {
+                    "전체".to_string()
+                } else {
+                    port.to_string()
+                },
                 vlan.map_or_else(|| "전체".into(), |v| v.to_string()),
                 cidr.map_or_else(|| "전체".into(), |v| v.to_string())
             ),
@@ -394,7 +398,7 @@ fn monitor(terminal: &mut Ui, tab: &Tab) -> Result<bool> {
             KeyCode::Tab | KeyCode::BackTab if !details && nav.detail_area.width > 0 => {
                 side_focus = !side_focus
             }
-            KeyCode::PageUp | KeyCode::PageDown if details || side_focus => {
+            KeyCode::PageUp | KeyCode::PageDown if details || side_focus || diagnostics => {
                 detail_scroll = if key.code == KeyCode::PageUp {
                     detail_scroll.saturating_sub(nav.detail_rows)
                 } else {
@@ -431,10 +435,10 @@ fn monitor(terminal: &mut Ui, tab: &Tab) -> Result<bool> {
             KeyCode::Char('?') => help::show(terminal, tab.inline)?,
             KeyCode::Char('s') => return Ok(true),
             KeyCode::Char('q') => break,
-            KeyCode::Down | KeyCode::Char('j') if details || side_focus => {
+            KeyCode::Down | KeyCode::Char('j') if details || side_focus || diagnostics => {
                 detail_scroll = detail_scroll.saturating_add(1).min(nav.max_scroll)
             }
-            KeyCode::Up | KeyCode::Char('k') if details || side_focus => {
+            KeyCode::Up | KeyCode::Char('k') if details || side_focus || diagnostics => {
                 detail_scroll = detail_scroll.saturating_sub(1)
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -457,7 +461,10 @@ fn monitor(terminal: &mut Ui, tab: &Tab) -> Result<bool> {
                 detail_scroll = 0;
                 diagnostics = false;
             }
-            KeyCode::Char('i') => diagnostics = !diagnostics,
+            KeyCode::Char('i') => {
+                diagnostics = !diagnostics;
+                detail_scroll = 0;
+            }
             KeyCode::Esc => {
                 side_focus = false;
                 details = false;
@@ -478,6 +485,7 @@ mod tests {
         let mut state = State::default();
         state.publish(
             Ok(Snapshot {
+                interfaces: vec![],
                 at: std::time::Instant::now(),
                 completed_at: std::time::SystemTime::now(),
                 status: "good".into(),

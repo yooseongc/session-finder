@@ -4,7 +4,7 @@ use crate::{
     Result,
 };
 use aya::{
-    maps::{Array, HashMap, PerCpuArray},
+    maps::{Array, HashMap, PerCpuHashMap, PerCpuValues},
     programs::{Xdp, XdpFlags},
     Ebpf, EbpfLoader,
 };
@@ -144,7 +144,9 @@ fn join_promiscuous(fd: &OwnedFd, index: u32) -> std::io::Result<()> {
 pub struct Collector {
     _membership: OwnedFd,
     bpf: Ebpf,
-    interfaces: std::collections::HashMap<u32, String>,
+    interfaces: std::collections::BTreeMap<u32, String>,
+    prior_rx: std::collections::BTreeMap<u32, u64>,
+    prior_time: Option<Instant>,
     idle_ns: u64,
     grace_ns: u64,
     sequence: u64,
@@ -165,6 +167,7 @@ impl Collector {
         };
         let mut bpf = EbpfLoader::new()
             .set_max_entries("FLOWS", *capacity)
+            .set_max_entries("OUTCOMES", iface.len().try_into()?)
             .load(aya::include_bytes_aligned!("../target/observe.o"))?;
         Array::<_, Rule>::try_from(bpf.map_mut("RULE").ok_or("missing RULE")?)?.set(
             0,
@@ -181,12 +184,12 @@ impl Collector {
             .set(0, idle_ns, 0)?;
         let gc: &mut Xdp = bpf.program_mut("gc").ok_or("missing gc")?.try_into()?;
         gc.load()?;
-        let observe: &mut Xdp = bpf
-            .program_mut("observe")
-            .ok_or("missing observe")?
-            .try_into()?;
-        observe.load()?;
-        let mut interfaces = std::collections::HashMap::new();
+        let mut interfaces = std::collections::BTreeMap::new();
+        let cpus = aya::util::nr_cpus().map_err(|(_, err)| err)?;
+
+        let mut outcomes = PerCpuHashMap::<_, u32, [u64; 7]>::try_from(
+            bpf.map_mut("OUTCOMES").ok_or("missing OUTCOMES")?,
+        )?;
         let membership = promiscuity_socket()
             .map_err(|e| format!("mirror promiscuity socket (CAP_NET_RAW): {e}"))?;
         for device in iface {
@@ -195,17 +198,27 @@ impl Collector {
             if index == 0 {
                 return Err(format!("{device}: {}", std::io::Error::last_os_error()).into());
             }
+            outcomes.insert(index, PerCpuValues::try_from(vec![[0u64; 7]; cpus])?, 0)?;
+            interfaces.insert(index, device.clone());
+        }
+        let observe: &mut Xdp = bpf
+            .program_mut("observe")
+            .ok_or("missing observe")?
+            .try_into()?;
+        observe.load()?;
+        for (&index, device) in &interfaces {
             observe
                 .attach_to_if_index(index, XdpFlags::SKB_MODE)
                 .map_err(|e| format!("generic XDP attach {device}: {e:?}"))?;
             join_promiscuous(&membership, index)
                 .map_err(|e| format!("promiscuous membership {device}: {e}"))?;
-            interfaces.insert(index, device.clone());
         }
         Ok(Self {
             _membership: membership,
             bpf,
             interfaces,
+            prior_rx: Default::default(),
+            prior_time: None,
             idle_ns,
             grace_ns,
             sequence: 0,
@@ -334,17 +347,49 @@ impl Collector {
                 }
             })
             .collect();
-        let outcomes =
-            PerCpuArray::<_, u64>::try_from(self.bpf.map("OUTCOMES").ok_or("missing OUTCOMES")?)?;
+        let outcomes = PerCpuHashMap::<_, u32, [u64; 7]>::try_from(
+            self.bpf.map("OUTCOMES").ok_or("missing OUTCOMES")?,
+        )?;
+        let sampled = Instant::now();
+        let elapsed = self
+            .prior_time
+            .map(|last| sampled.duration_since(last).as_secs_f64());
         let mut counts = [0u64; 7];
-        for (index, value) in counts.iter_mut().enumerate() {
-            *value = outcomes.get(&(index as u32), 0)?.iter().sum();
+        let mut interfaces = Vec::with_capacity(self.interfaces.len());
+        for (&index, name) in &self.interfaces {
+            let mut sums = [0u64; 7];
+            for cpu in outcomes.get(&index, 0)?.iter() {
+                for (sum, n) in sums.iter_mut().zip(cpu) {
+                    *sum += n;
+                }
+            }
+            let rx = sums.iter().sum::<u64>();
+            let pps = self
+                .prior_rx
+                .get(&index)
+                .zip(elapsed)
+                .filter(|(_, s)| *s > 0.0)
+                .map(|(old, s)| rx.saturating_sub(*old) as f64 / s);
+            interfaces.push(crate::view::InterfaceSample {
+                name: name.clone(),
+                index,
+                rx,
+                tracked: sums[6],
+                pps,
+            });
+            for (total, n) in counts.iter_mut().zip(sums) {
+                *total += n;
+            }
+        }
+        self.prior_time = Some(sampled);
+        for nic in &interfaces {
+            self.prior_rx.insert(nic.index, nic.rx);
         }
         let rx: u64 = counts.iter().sum();
         let [unsupported, malformed, insert_failed, contention, other_protocol, filter_rejected, tracked_packets] =
             counts;
         self.sequence += 1;
-        Ok(Snapshot{at:Instant::now(),completed_at:std::time::SystemTime::now(),status:format!("tuples={total} xdp_rx={rx} tracked_packets={tracked_packets} other_protocol={other_protocol} filter_rejected={filter_rejected} unsupported={unsupported} malformed={malformed} insert_failed={insert_failed} contention={contention} unstable={unstable} expiry_candidates={} sample={}",expired.len(),self.sequence),
+        Ok(Snapshot{interfaces,at:Instant::now(),completed_at:std::time::SystemTime::now(),status:format!("tuples={total} xdp_rx={rx} tracked_packets={tracked_packets} other_protocol={other_protocol} filter_rejected={filter_rejected} unsupported={unsupported} malformed={malformed} insert_failed={insert_failed} contention={contention} unstable={unstable} expiry_candidates={} sample={}",expired.len(),self.sequence),
             columns:"observed_ms a b vlan a_bytes b_bytes a_packets b_packets last_a_rx_iface last_b_rx_iface",rows})
     }
 }

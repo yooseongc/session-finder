@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('smoke', 'scale', 'reconnect', 'live')]
+    [ValidateSet('smoke', 'scale', 'reconnect', 'live', 'profile', 'traffic')]
     [string]$Suite = 'smoke'
 )
 $ErrorActionPreference = 'Stop'

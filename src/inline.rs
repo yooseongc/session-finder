@@ -412,6 +412,7 @@ impl Collector {
             f.sort
         };
         Ok(Snapshot {
+            interfaces:vec![],
             at: Instant::now(),
             completed_at:std::time::SystemTime::now(),
             status: format!(

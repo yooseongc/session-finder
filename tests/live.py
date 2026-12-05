@@ -49,6 +49,11 @@ def lifetime():
         out, err = p.communicate(timeout=10)
         assert p.returncode == 0, err
     assert "tuples=4 " in out, out
+    stats=dict(term.split("=",1) for term in out.splitlines()[0][2:].split())
+    ingress=[socket.if_nametoindex(dev) for dev in ("sf-rx","sf-tx")]
+    assert [int(stats[f"if{i}_tcp"]) for i in ingress] == [12,1], stats
+    assert sum(int(stats[f"if{i}_rx"]) for i in ingress) == int(stats["xdp_rx"]), stats
+    assert stats["interval_ms"] == "—" and stats["collect_ms"] == stats["peak60_ms"], stats
     observed=next(line for line in out.splitlines() if ":40003 " in line)
     assert "a_mss=unobserved b_mss=unobserved a_max_ip_bytes=48 b_max_ip_bytes=unobserved" in observed, observed
     handshake=next(line for line in out.splitlines() if ":40000 " in line)
@@ -227,6 +232,11 @@ def terminal():
                     key("Tab", "Tab", "Tab", "Tab", "C-u", "32", "F5")
                     screen("세션 / 미러")
                     screen("0 흐름")
+                    screen("수집 조건 내 전체 흐름")
+                    key("i")
+                    screen("최근 60개 최대 수집 시간")
+                    screen("sf-rx  XDP 수신")
+                    key("i")
                     key("p")
                     screen("표본 고정 #")
                     with socket.socket(socket.AF_PACKET,socket.SOCK_RAW) as tx:
@@ -235,6 +245,7 @@ def terminal():
                         tx.send(mirrored(True,40))
                     time.sleep(2.2)
                     screen("0 흐름",absent="192.0.2.1:40000")
+                    screen("조회 필터 · 고정 0행")
                     key("p")
                     table=screen("192.0.2.1:40000")
                     assert "100 B" in table and "40 B" in table,table

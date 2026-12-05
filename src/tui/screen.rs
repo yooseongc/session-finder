@@ -557,7 +557,12 @@ pub(super) fn draw(f: &mut Frame, s: &ViewState) -> Navigation {
         origin,
     );
     f.render_widget(
-        Paragraph::new(format!(" {}", tab.scope)).style(ink(MUTED)),
+        Paragraph::new(format!(
+            " 수집 조건 · {}  {}",
+            if tab.inline { "SOCK_DIAG" } else { "XDP" },
+            tab.scope
+        ))
+        .style(ink(MUTED)),
         scope,
     );
     if let Some(snapshot) = s.sample {
@@ -621,17 +626,54 @@ pub(super) fn draw(f: &mut Frame, s: &ViewState) -> Navigation {
     let row = s.sample.and_then(|snapshot| snapshot.rows.get(s.selected));
     nav.list_rows = body.height.saturating_sub(3).max(1);
     if s.diagnostics {
-        let lines = s
-            .sample
-            .map(|v| {
-                v.status
+        let mut lines = Vec::new();
+        if let Some(sample) = s.sample {
+            let status = &sample.status;
+            for (key, label) in [
+                ("collect_ms", "최근 수집 시간 (ms)"),
+                ("interval_ms", "실제 표본 간격 (ms)"),
+                ("peak60_ms", "최근 60개 최대 수집 시간 (ms)"),
+            ] {
+                lines.push(Line::raw(format!(
+                    "{label}  {}",
+                    stat(status, key).unwrap_or("—")
+                )));
+            }
+            for nic in &sample.interfaces {
+                lines.push(Line::raw(format!(
+                    "{}  XDP 수신 {} · TCP 집계 {} · 수신 {}/s",
+                    nic.name,
+                    nic.rx,
+                    nic.tracked,
+                    nic.pps.map_or_else(|| "—".into(), |n| format!("{n:.1}"))
+                )));
+            }
+            lines.extend(
+                status
                     .split_whitespace()
                     .filter_map(|p| p.split_once('='))
-                    .map(|(k, v)| Line::raw(format!("{}  {}", metric_label(k), metric_label(v))))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        f.render_widget(Paragraph::new(lines).block(block("수집 통계".into())), body);
+                    .filter(|(k, _)| {
+                        !matches!(*k, "collect_ms" | "interval_ms" | "peak60_ms" | "dump_ms")
+                    })
+                    .map(|(k, v)| Line::raw(format!("{}  {}", metric_label(k), metric_label(v)))),
+            );
+        }
+        let panel = block("수집 통계".into());
+        let inner = panel.inner(body);
+        nav.detail_rows = inner.height.max(1);
+        let info = Paragraph::new(lines).wrap(Wrap { trim: false });
+        nav.max_scroll = (info.line_count(inner.width.max(1)).min(u16::MAX as usize) as u16)
+            .saturating_sub(inner.height);
+        let panel = if nav.max_scroll > 0 {
+            panel.title_bottom(" ↑↓ · PgUp/PgDn 이동 ")
+        } else {
+            panel
+        };
+        f.render_widget(
+            info.scroll((s.detail_scroll.min(nav.max_scroll), 0))
+                .block(panel),
+            body,
+        );
     } else if s.details {
         inspect(f, body, row, tab.inline, s.detail_scroll, true, &mut nav);
     } else if area.width >= 128 {
@@ -655,11 +697,19 @@ pub(super) fn draw(f: &mut Frame, s: &ViewState) -> Navigation {
     }
     let editing = s.edit.is_some();
     let expression = s.edit.unwrap_or(s.filter);
-    let label = if editing {
-        " 필터 편집  "
-    } else {
-        " 필터  "
+    let target = match s.pinned {
+        Some(n) => format!("고정 {n}행"),
+        None if tab.inline => "수집 조건 내 전체 소켓".into(),
+        None => "수집 조건 내 전체 흐름".into(),
     };
+    let label = format!(
+        " {} · {target}  ",
+        if editing {
+            "필터 편집"
+        } else {
+            "조회 필터"
+        }
+    );
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(label, bold(if editing { ACCENT } else { MUTED })),
